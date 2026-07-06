@@ -18,12 +18,14 @@ import re
 import sys
 import threading
 import time
+import random
 import traceback
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
 import openpyxl
+from openpyxl.styles import PatternFill
 import requests
 
 # ---------------------------------------------------------------------------
@@ -31,10 +33,18 @@ import requests
 # ---------------------------------------------------------------------------
 
 USITC_SEARCH_URL = "https://hts.usitc.gov/search"
-USITC_TIMEOUT = 30  # seconds per request
+USITC_SEARCH_JSON_URL = "https://hts.usitc.gov/reststop/search"
+USITC_TIMEOUT = 5  # seconds per request
 USITC_RETRIES = 3
 MAX_WORKERS = 8
+DEFAULT_API_KEY = "sk-f4deccf9fc62408ba348a1ada9143032"
+DEFAULT_LLM_MODEL = "deepseek-v4-flash"
+DEFAULT_LLM_BASE_URL = "https://api.deepseek.com/v1"
 CACHE_FILENAME = ".hts_cache.json"
+
+# LLM retry/backoff configuration
+LLM_MAX_RETRIES = 6
+LLM_BACKOFF_BASE = 1.0  # base seconds for exponential backoff
 
 # Column names we look for (case-insensitive)
 COL_HAWB = "hawb#"
@@ -74,12 +84,28 @@ def normalize_desc(description: str) -> str:
     return desc.upper()
 
 
+def normalize_hts_code(hts_code: str) -> str:
+    return re.sub(r"\D", "", str(hts_code or ""))
+
+
+def validate_recommended_hts(candidate: str, timeout: int = USITC_TIMEOUT) -> str:
+    normalized = normalize_hts_code(candidate)
+    if len(normalized) != 10:
+        return ""
+    try:
+        if usitc_verify(normalized, timeout=timeout).get("valid", False):
+            return normalized
+    except Exception:
+        pass
+    return ""
+
+
 def _cache_key(description: str, hts_code: str) -> str:
     """Deterministic cache key from (description, HTS).
 
     Descriptions are normalized for matching; LLM always receives original.
     """
-    raw = f"{normalize_desc(description)}|||{hts_code.strip()}"
+    raw = f"{normalize_desc(description)}|||{normalize_hts_code(hts_code)}"
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
@@ -116,12 +142,21 @@ class Cache:
 
     def get(self, desc: str, hts: str) -> dict | None:
         key = _cache_key(desc, hts)
+        hit = key in self._data
+        try:
+            print(f"[CACHE] get key={key[:8]}... -> {'HIT' if hit else 'MISS'}")
+        except Exception:
+            pass
         return self._data.get(key)
 
     def put(self, desc: str, hts: str, result: dict) -> None:
         key = _cache_key(desc, hts)
         with self._lock:
             self._data[key] = result
+            try:
+                print(f"[CACHE] put key={key[:8]}... size={len(self._data)}")
+            except Exception:
+                pass
             self._save()
 
     def __len__(self) -> int:
@@ -133,7 +168,7 @@ class Cache:
 # ---------------------------------------------------------------------------
 
 
-def usitc_verify(hts_code: str) -> dict:
+def usitc_verify(hts_code: str, timeout: int = USITC_TIMEOUT) -> dict:
     """Check whether an HTS code exists and return its legal text snippet.
 
     Returns dict with keys: valid (bool), text (str|None), error (str|None).
@@ -146,31 +181,74 @@ def usitc_verify(hts_code: str) -> dict:
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
-        "Accept": "text/html,application/xhtml+xml",
     })
+
+    def _normalize_code(s: str) -> str:
+        return re.sub(r"\D", "", s)
+
+    def _payload_contains_code(data: Any) -> bool:
+        if isinstance(data, dict):
+            return any(_payload_contains_code(v) for v in data.values())
+        if isinstance(data, list):
+            return any(_payload_contains_code(v) for v in data)
+        if isinstance(data, str):
+            return _normalize_code(data) == clean
+        return False
+
+    def _parse_json_snippet(data: Any) -> str:
+        try:
+            raw = json.dumps(data, ensure_ascii=False)
+            return raw[:500]
+        except Exception:
+            return ""
 
     last_error = None
     for attempt in range(1, USITC_RETRIES + 1):
         try:
-            # USITC search returns a page; we check if the code appears in results
+            # Prefer the JSON REST endpoint, which is more reliable for exact HTS lookups.
+            resp = session.get(
+                USITC_SEARCH_JSON_URL,
+                params={"keyword": clean},
+                headers={"Accept": "application/json, text/plain, */*"},
+                timeout=timeout,
+            )
+            if resp.status_code == 200:
+                try:
+                    payload = resp.json()
+                except ValueError:
+                    payload = None
+                if payload is not None and _payload_contains_code(payload):
+                    return {"valid": True, "text": _parse_json_snippet(payload), "error": None}
+                if payload is not None:
+                    return {"valid": False, "text": None, "error": "Not found in USITC JSON search"}
+            elif resp.status_code == 429:
+                time.sleep(2 ** attempt)
+                continue
+            else:
+                last_error = f"HTTP {resp.status_code}"
+        except requests.RequestException as exc:
+            last_error = str(exc)
+            time.sleep(1 * attempt)
+
+        try:
+            # Fallback to HTML search if JSON search fails or returns unexpected content.
             resp = session.get(
                 USITC_SEARCH_URL,
                 params={"query": clean},
-                timeout=USITC_TIMEOUT,
+                headers={"Accept": "text/html,application/xhtml+xml"},
+                timeout=timeout,
             )
             if resp.status_code == 200:
                 text = resp.text
-                # Simple heuristic: the code (or dotted version) appears in results
                 dotted = f"{clean[:4]}.{clean[4:6]}.{clean[6:8]}.{clean[8:10]}".rstrip(".")
                 if clean in text or dotted[:8] in text:
-                    # Extract a snippet around the code
                     idx = text.find(clean) if clean in text else text.find(dotted[:8])
                     snippet = text[max(0, idx - 100):idx + 300] if idx >= 0 else ""
-                    # Clean HTML tags from snippet
                     snippet = re.sub(r"<[^>]+>", " ", snippet)
                     snippet = re.sub(r"\s+", " ", snippet).strip()
                     return {"valid": True, "text": snippet[:500], "error": None}
                 else:
+                    print(f"[USITC] HTS {hts_code} not found in HTML search")
                     return {"valid": False, "text": None, "error": "Not found in USITC search"}
             elif resp.status_code == 429:
                 time.sleep(2 ** attempt)
@@ -242,20 +320,51 @@ HTS Number: {hts_code}
 Return JSON only."""
 
 
+def _parse_json_response(raw: str) -> dict | None:
+    """Attempt to parse JSON from the raw LLM response."""
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        pass
+
+    if raw.startswith("```"):
+        raw = re.sub(r"^```(?:json)?\s*", "", raw)
+        raw = re.sub(r"\s*```$", "", raw)
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            pass
+
+    start = raw.find("{")
+    end = raw.rfind("}")
+    if start != -1 and end != -1 and end > start:
+        candidate = raw[start:end + 1]
+        try:
+            return json.loads(candidate)
+        except json.JSONDecodeError:
+            pass
+
+    return None
+
+
 def llm_classify(
     description: str,
     hts_code: str,
     api_key: str | None = None,
-    model: str = "deepseek-chat",
-    base_url: str = "https://api.deepseek.com/v1",
+    model: str = DEFAULT_LLM_MODEL,
+    base_url: str = DEFAULT_LLM_BASE_URL,
 ) -> dict:
     """Classify a single (description, HTS) pair. Retries once on JSON failure."""
     import openai
+    try:
+        print(f"[LLM] call model={model} base_url={base_url}")
+    except Exception:
+        pass
 
     client = openai.OpenAI(api_key=api_key, base_url=base_url)
     user_prompt = _build_user_prompt(description, hts_code)
 
-    for attempt in (1, 2):
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
         resp = client.chat.completions.create(
             model=model,
             messages=[
@@ -263,22 +372,161 @@ def llm_classify(
                 {"role": "user", "content": user_prompt},
             ],
             temperature=0.1,
-            max_tokens=800,
+            max_tokens=1500,
         )
-        raw = resp.choices[0].message.content.strip()
+        try:
+            choices_len = len(resp.choices)
+            msg = resp.choices[0].message
+            content = getattr(msg, 'content', None)
+            print(f"[LLM] resp choices={choices_len} content_type={type(content).__name__}")
+            if content is not None:
+                print(f"[LLM] resp content length={len(content)}")
+        except Exception:
+            pass
+        raw = getattr(resp.choices[0].message, 'content', "")
+        raw = raw.strip() if raw else ""
+        try:
+            raw_snip = raw[:200].replace("\n", " ")
+            print(f"[LLM] raw response (truncated): {raw_snip}")
+            print(f"[LLM] raw length={len(raw)} repr={repr(raw)}")
+        except Exception:
+            pass
         if raw.startswith("```"):
             raw = re.sub(r"^```(?:json)?\s*", "", raw)
             raw = re.sub(r"\s*```$", "", raw)
-        try:
-            result = json.loads(raw)
-        except json.JSONDecodeError:
-            if attempt == 1:
+        result = _parse_json_response(raw)
+        if result is None:
+            print(f"[LLM] failed to parse JSON on attempt {attempt} (len={len(raw)})")
+            if attempt < LLM_MAX_RETRIES:
+                # aggressive exponential backoff with jitter
+                jitter = random.uniform(0, 0.5 * LLM_BACKOFF_BASE)
+                sleep_time = LLM_BACKOFF_BASE * (2 ** (attempt - 1)) + jitter
+                print(f"[LLM] retrying after {sleep_time:.1f}s (attempt {attempt}/{LLM_MAX_RETRIES})")
+                time.sleep(sleep_time)
                 continue
-            raise
+            raise ValueError(f"Invalid LLM JSON response: {repr(raw)[:200]}")
         for key in ("judgment", "recommended_hts", "compliant_description", "rationale"):
             if key not in result:
                 result[key] = ""
+
+        # Preserve the raw LLM-recommended HTS before validation so we can write it back
+        raw_rec = result.get("recommended_hts", "") or ""
+        result["_recommended_hts_raw"] = raw_rec
+        # Validate and store normalized value (may become empty if invalid)
+        validated = validate_recommended_hts(raw_rec)
+        result["recommended_hts"] = validated
+        result["_recommended_hts_valid"] = bool(validated)
         return result
+
+
+def llm_recommend_hts(
+    description: str,
+    original_hts: str | None = None,
+    api_key: str | None = None,
+    model: str = DEFAULT_LLM_MODEL,
+    base_url: str = DEFAULT_LLM_BASE_URL,
+    timeout: int = USITC_TIMEOUT,
+) -> str:
+    """Ask the LLM to return a 10-digit HTS recommendation (digits only) or empty string.
+
+    This helper will verify any candidate using `usitc_verify()` and only return
+    a candidate that passes USITC verification.
+    """
+    import openai
+    client = openai.OpenAI(api_key=api_key, base_url=base_url)
+    prompt = (
+        "Provide the most appropriate 10-digit HTS code for the following part description. "
+        "Reply with only the numeric HTS (digits only), no extra text.\n\n"
+        f"Description: {description}"
+    )
+
+    # First pass: single HTS recommendation
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "You are an expert HTS classifier. Reply only with a 10-digit HTS numeric code."},
+                    {"role": "user", "content": prompt},
+                ],
+                temperature=0,
+                max_tokens=64,
+            )
+            raw = getattr(resp.choices[0].message, "content", "") or ""
+            raw = raw.strip()
+            digits = re.sub(r"\D", "", raw)
+            if len(digits) >= 10:
+                candidate = digits[:10]
+                # If candidate equals original, try alternative strategy below
+                if original_hts:
+                    orig_digits = re.sub(r"\D", "", original_hts)
+                    if candidate == orig_digits:
+                        # attempt another try (don't immediately accept original)
+                        continue
+                # Verify candidate via USITC before accepting
+                try:
+                    usitc_res = usitc_verify(candidate, timeout=timeout)
+                    if usitc_res.get("valid"):
+                        return candidate
+                    else:
+                        print(f"[LLM_RECOMMEND] candidate {candidate} failed USITC verification")
+                        # continue trying
+                except Exception as exc:
+                    print(f"[LLM_RECOMMEND] USITC verify failed for {candidate}: {exc}")
+        except Exception as exc:
+            print(f"[LLM_RECOMMEND] attempt {attempt} error: {exc}")
+
+        if attempt < LLM_MAX_RETRIES:
+            jitter = random.uniform(0, 0.5 * LLM_BACKOFF_BASE)
+            sleep_time = LLM_BACKOFF_BASE * (2 ** (attempt - 1)) + jitter
+            time.sleep(sleep_time)
+
+    # Alternative pass: ask for up to 3 alternatives, pick the first different one that passes USITC
+    alt_prompt = (
+        "Provide up to three alternative 10-digit HTS codes (digits only), different from the original HTS. "
+        "Reply with comma-separated numeric HTS codes only, no extra text.\n\n"
+        f"Original HTS: {original_hts or ''}\nDescription: {description}"
+    )
+    for attempt in range(1, LLM_MAX_RETRIES + 1):
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=[
+                    {"role": "system", "content": "You are an expert HTS classifier. Reply only with comma-separated 10-digit HTS numeric codes."},
+                    {"role": "user", "content": alt_prompt},
+                ],
+                temperature=0,
+                max_tokens=128,
+            )
+            raw = getattr(resp.choices[0].message, "content", "") or ""
+            raw = raw.strip()
+            # extract all digit-groups
+            all_digits = re.findall(r"\d+", raw)
+            for d in all_digits:
+                dnorm = d[:10]
+                if original_hts:
+                    orig_digits = re.sub(r"\D", "", original_hts)
+                    if dnorm == orig_digits:
+                        continue
+                if len(dnorm) == 10:
+                    # verify with USITC
+                    try:
+                        usitc_res = usitc_verify(dnorm, timeout=timeout)
+                        if usitc_res.get("valid"):
+                            return dnorm
+                        else:
+                            print(f"[LLM_RECOMMEND_ALT] candidate {dnorm} failed USITC verification")
+                    except Exception as exc:
+                        print(f"[LLM_RECOMMEND_ALT] USITC verify failed for {dnorm}: {exc}")
+        except Exception as exc:
+            print(f"[LLM_RECOMMEND_ALT] attempt {attempt} error: {exc}")
+
+        if attempt < LLM_MAX_RETRIES:
+            jitter = random.uniform(0, 0.5 * LLM_BACKOFF_BASE)
+            sleep_time = LLM_BACKOFF_BASE * (2 ** (attempt - 1)) + jitter
+            time.sleep(sleep_time)
+
+    return ""
 
 # ---------------------------------------------------------------------------
 # Result formatting
@@ -344,8 +592,8 @@ def audit_file(
     timeout: int = USITC_TIMEOUT,
     api_key: str | None = None,
     dry_run: bool = False,
-    base_url: str = "https://api.deepseek.com/v1",
-    model: str = "deepseek-chat",
+    base_url: str = DEFAULT_LLM_BASE_URL,
+    model: str = DEFAULT_LLM_MODEL,
 ) -> Path:
     """Main audit pipeline. Returns path to output file."""
     input_path = Path(input_path).resolve()
@@ -353,28 +601,9 @@ def audit_file(
         cache_dir = input_path.parent
     cache_path = Path(cache_dir) / CACHE_FILENAME
 
-    # Auto-resolve API key: Codex config first, then env vars
-    if not api_key and not dry_run:
-        try:
-            import tomllib
-            codex_config = Path.home() / ".codex" / "config.toml"
-            if codex_config.exists():
-                cfg = tomllib.loads(codex_config.read_text())
-                providers = cfg.get("model_providers", {})
-                for name in ("DeepSeek", "OpenRouter", "CodexPlusPlus"):
-                    p = providers.get(name, {})
-                    env_var = p.get("env_key", "")
-                    if env_var:
-                        token = os.getenv(env_var, "")
-                        if token:
-                            api_key = token
-                            break
-                    token = p.get("experimental_bearer_token", "")
-                    if token:
-                        api_key = token
-                        break
-        except Exception:
-            pass
+    # Fallback to DEFAULT_API_KEY
+    if not api_key:
+        api_key = DEFAULT_API_KEY
 
 
     # -- 1. Read Excel -------------------------------------------------------
@@ -420,13 +649,22 @@ def audit_file(
         desc = item["description"]
         hts = item["hts"]
 
+        try:
+            print(f"[PROCESS] start hawb={item.get('hawb','-')} desc={desc[:60]} hts={hts}")
+        except Exception:
+            pass
+
         # Check cache
         cached = cache.get(desc, hts)
         if cached:
             return _cache_key(desc, hts), cached
 
         # Verify USITC first (informational; LLM still does final classification)
-        usitc_result = usitc_verify(hts)
+        usitc_result = usitc_verify(hts, timeout=timeout)
+        try:
+            print(f"[PROCESS] USITC valid={usitc_result.get('valid')} error={usitc_result.get('error')}")
+        except Exception:
+            pass
 
         # Classify via LLM
         if dry_run:
@@ -438,8 +676,10 @@ def audit_file(
             }
         else:
             try:
+                print("[PROCESS] calling LLM...")
                 result = llm_classify(desc, hts, api_key=api_key, base_url=base_url, model=model)
             except Exception as exc:
+                print(f"[PROCESS] LLM call exception: {exc}")
                 result = {
                     "judgment": "Pending Review",
                     "recommended_hts": hts,
@@ -453,8 +693,59 @@ def audit_file(
 
         # Store original description for cache-match traceability
         result["_original_desc"] = desc
-        # Store in cache
-        cache.put(desc, hts, result)
+
+        # If USITC says the HTS is invalid, force Non-Compliant and obtain a recommended HTS
+        if not usitc_result.get("valid"):
+            try:
+                if result.get("judgment") != "Non-Compliant":
+                    print("[PROCESS] USITC invalid — forcing judgment=Non-Compliant")
+                    result["judgment"] = "Non-Compliant"
+
+                rec = normalize_hts_code(result.get("recommended_hts", "") or "")
+                orig_digits = normalize_hts_code(hts or "")
+                rec_valid = False
+                if len(rec) == 10:
+                    try:
+                        rec_valid = usitc_verify(rec, timeout=timeout).get("valid", False)
+                    except Exception:
+                        rec_valid = False
+
+                if not rec or rec == orig_digits or not rec_valid:
+                    print("[PROCESS] requesting recommended HTS from LLM...")
+                    try:
+                        recommended = llm_recommend_hts(desc, original_hts=hts, api_key=api_key, base_url=base_url, model=model, timeout=timeout)
+                        if recommended:
+                            # preserve the original candidate for output if validation fails
+                            result["_recommended_hts_raw"] = recommended
+                            validated_recommended = validate_recommended_hts(recommended, timeout=timeout)
+                            result["recommended_hts"] = validated_recommended
+                            result["_recommended_hts_valid"] = bool(validated_recommended)
+                            result["rationale"] = (result.get("rationale", "") + f" Recommended HTS: {validated_recommended}.").strip() if validated_recommended else result.get("rationale", "")
+                            if validated_recommended:
+                                print(f"[PROCESS] recommended HTS -> {validated_recommended}")
+                            else:
+                                print("[PROCESS] recommended HTS candidate failed validation")
+                        else:
+                            # no candidate returned; keep any existing raw recommendation (llm_classify may have set it)
+                            result["recommended_hts"] = ""
+                            result["_recommended_hts_valid"] = False
+                    except Exception as e:
+                        print(f"[PROCESS] recommend HTS failed: {e}")
+                        result["recommended_hts"] = ""
+                else:
+                    result["recommended_hts"] = rec
+            except Exception:
+                pass
+        # Only cache non-Pending Review results
+        if result.get("judgment") != "Pending Review":
+            cache.put(desc, hts, result)
+        else:
+            print(f"[CACHE] skip caching Pending Review for HTS {hts}")
+
+        hawb_id = item.get("hawb", "-")
+        desc_short = desc[:50]
+        jdg = result.get("judgment", "?")
+        print(f"      [{hawb_id}] {desc_short:50s}  HTS {hts:12s} -> {jdg}")
         return _cache_key(desc, hts), result
 
     print(f"[3/5] Auditing with {max_workers} workers "
@@ -465,8 +756,9 @@ def audit_file(
         futures = {}
         for item in unique_items:
             key = _cache_key(item["description"], item["hts"])
-            if cache.get(item["description"], item["hts"]):
-                results_map[key] = cache.get(item["description"], item["hts"])
+            cached = cache.get(item["description"], item["hts"])
+            if cached:
+                results_map[key] = cached
                 cache_hits += 1
             else:
                 pending.append(key)
@@ -488,11 +780,26 @@ def audit_file(
     output_rows: list[list] = [headers + [COL_RESULT, COL_JUDGMENT, COL_RECOMMENDED_HTS, COL_COMPLIANT_DESC]]
     stats = {"Compliant": 0, "Basically Compliant": 0, "Non-Compliant": 0, "Pending Review": 0}
 
+    # Keep track of which rows need highlighting for Recommended HTS column
+    highlight_flags: list[bool] = []  # aligns with data rows (not including header)
+
     for row in rows:
         key = _cache_key(row["description"], row["hts"])
         r = results_map.get(key, {})
         judgment = r.get("judgment", "Pending Review")
-        recommended = r.get("recommended_hts", row["hts"])
+
+        # Preserve original LLM raw recommendation if available
+        raw_rec = r.get("_recommended_hts_raw", r.get("recommended_hts", "") or "")
+        # If results_map has a normalized 10-digit recommended_hts, prefer that
+        normalized_rec = normalize_hts_code(r.get("recommended_hts", ""))
+        if len(normalized_rec) == 10:
+            recommended = normalized_rec
+            highlight = False
+        else:
+            # Do NOT clear the original recommendation — write it back for manual review and highlight
+            recommended = raw_rec
+            highlight = bool(recommended)
+
         compliant = r.get("compliant_description", row["description"])
         rationale = r.get("rationale", "")
         cached_orig = r.get("_original_desc", "")
@@ -507,6 +814,7 @@ def audit_file(
         output_rows.append(
             list(row["row_data"]) + [result_block, judgment, recommended, compliant]
         )
+        highlight_flags.append(highlight)
         stats[judgment] = stats.get(judgment, 0) + 1
 
     # -- 5. Write output Excel -----------------------------------------------
@@ -523,6 +831,19 @@ def audit_file(
             out_ws.title = ws.title
             for row_data in output_rows:
                 out_ws.append(row_data)
+            # Apply highlights for Recommended HTS column
+            try:
+                rec_col_idx = len(headers) + 3  # 1-based index for Recommended HTS
+                # data rows start at Excel row 2
+                for i, highlight in enumerate(highlight_flags, start=2):
+                    if highlight:
+                        try:
+                            cell = out_ws.cell(row=i, column=rec_col_idx)
+                            cell.fill = PatternFill(start_color='FFFF00', end_color='FFFF00', fill_type='solid')
+                        except Exception:
+                            pass
+            except Exception:
+                pass
             out_ws.freeze_panes = "A2"
             out_wb.save(write_path)
             if write_path != output_path:
@@ -570,16 +891,18 @@ def main() -> None:
     parser.add_argument("--dry-run", action="store_true",
                         help="USITC verification only, skip LLM calls")
     parser.add_argument("--api-key", help="API key for LLM (or set OPENAI_API_KEY)")
-    parser.add_argument("--base-url", default="https://api.deepseek.com/v1",
-                        help="LLM API base URL (default: OpenRouter)")
-    parser.add_argument("--model", default="deepseek-chat",
-                        help="LLM model name (default: openai/gpt-4.1-nano)")
+    parser.add_argument("--base-url", default=DEFAULT_LLM_BASE_URL,
+                        help=f"LLM API base URL (default: {DEFAULT_LLM_BASE_URL})")
+    parser.add_argument("--model", default=DEFAULT_LLM_MODEL,
+                        help=f"LLM model name (default: {DEFAULT_LLM_MODEL})")
     parser.add_argument("--cache-dir", help="Cache file directory (default: input file dir)")
 
     args = parser.parse_args()
 
     # Try CLI arg > Codex config > env vars
     api_key = args.api_key
+    if not api_key:
+        api_key = DEFAULT_API_KEY
     if not api_key:
         # Read from Codex config.toml first (matches base_url intent)
         try:

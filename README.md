@@ -1,4 +1,6 @@
 # Batch HTS Compliance Audit
+ 
+Version: v1.1
 
 批量 HTSUS（美国协调关税表）合规审查工具。审计 Excel 文件中货运描述与申报 HTS 编码的合规性，基于 USITC 在线验证 + LLM 智能分类（GRI/USRI 归类框架）。
 
